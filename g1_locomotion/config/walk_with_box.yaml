@@ -1,5 +1,5 @@
 name: walk_with_box
-model: policies/walk_box_pos_v2.onnx
+model: policies/walk_box_pos_v4.onnx
 
 frequency_hz: 60.0
 input_name: obs

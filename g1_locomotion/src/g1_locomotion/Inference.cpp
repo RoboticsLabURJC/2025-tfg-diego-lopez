@@ -1,352 +1,975 @@
 #include "g1_locomotion/Inference.hpp"
 
+#include <yaml-cpp/yaml.h>
+
+#include "ament_index_cpp/get_package_share_directory.hpp"
+
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Vector3.h"
 
-#include "ament_index_cpp/get_package_share_directory.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <unordered_set>
+#include <utility>
 
 namespace g1_locomotion
 {
 
-using namespace std::chrono_literals;
-using std::placeholders::_1;
-
-Inference::Inference() : Node("inference")
+namespace
 {
-    // RCLCPP_INFO(
-    //     get_logger(),
-    //     "policy_joints_.size() = %zu",
-    //     policy_joints_.size());
-    // La política determina cuántas acciones tiene la red.
-    previous_inference_.assign(policy_joints_.size(), 0.0f);
-    vel_.assign(policy_joints_.size(), 0.0f);
-    pos_.assign(policy_joints_.size(), 0.0f);
-    // RCLCPP_INFO(
-    //     get_logger(),
-    //     "previous_inference_.size() = %zu",
-    //     previous_inference_.size());
 
-    joint_publishers_.resize(policy_joints_.size());
+// Comprobar que un valor puede utilizarse como float32.
+bool is_float32(double value)
+{
+    return std::isfinite(value) &&
+           std::abs(value) <= std::numeric_limits<float>::max();
+}
 
-    // ------------------------------------------------------------
-    // Validación de la política
-    // ------------------------------------------------------------
+}  // namespace
 
-    for (const auto& joint : policy_joints_) {
+// -----------------------------------------------------------------------------
+// Constructor
+// -----------------------------------------------------------------------------
 
-        if (default_pos_.find(joint) == default_pos_.end()) {
+Inference::Inference()
+    : Node("inference")
+{
+    load_robot_config();
+    load_default_policy();
+    load_policy_model();
+
+    for (const auto& entry : robot_config_.default_positions) {
+        joint_measurements_.try_emplace(entry.first);
+    }
+
+    create_joint_publishers();
+
+    using std::placeholders::_1;
+
+    const auto sensor_qos = rclcpp::QoS(1).best_effort();
+
+    joint_state_sub_ =
+        create_subscription<sensor_msgs::msg::JointState>(
+            "/g1/joint_states",
+            sensor_qos,
+            std::bind(&Inference::joint_state_callback, this, _1));
+
+    imu_sub_ =
+        create_subscription<sensor_msgs::msg::Imu>(
+            "/g1/imu/pelvis",
+            sensor_qos,
+            std::bind(&Inference::imu_callback, this, _1));
+
+    odometry_sub_ =
+        create_subscription<nav_msgs::msg::Odometry>(
+            "/g1/pelvis/odometry",
+            sensor_qos,
+            std::bind(&Inference::odometry_callback, this, _1));
+
+    twist_sub_ =
+        create_subscription<geometry_msgs::msg::Twist>(
+            "/cmd_vel",
+            rclcpp::QoS(1).reliable().durability_volatile(),
+            std::bind(&Inference::twist_callback, this, _1));
+
+    const auto period = std::chrono::duration<double>(
+        1.0 / policy_config_.frequency_hz);
+
+    if (!std::isfinite(period.count()) ||
+        period < std::chrono::nanoseconds(1) ||
+        period >= std::chrono::nanoseconds::max())
+    {
+        throw std::runtime_error(
+            "Policy frequency produces an unsupported timer period");
+    }
+
+    inference_timer_ = create_wall_timer(
+        period,
+        std::bind(&Inference::inference_cycle, this));
+
+    RCLCPP_INFO(
+        get_logger(),
+        "Fixed policy '%s' initialized at %.2f Hz",
+        policy_config_.name.c_str(),
+        policy_config_.frequency_hz);
+}
+
+// -----------------------------------------------------------------------------
+// Configuración del robot
+// -----------------------------------------------------------------------------
+
+void Inference::load_robot_config()
+{
+    namespace fs = std::filesystem;
+
+    const fs::path config_path =
+        fs::path(
+            ament_index_cpp::get_package_share_directory("g1_locomotion"))
+        / "config" / "robot.yaml";
+
+    const YAML::Node config = YAML::LoadFile(config_path.string());
+
+    if (!config.IsMap()) {
+        throw std::runtime_error(
+            "Robot configuration must be a map: " + config_path.string());
+    }
+
+    const YAML::Node robot = config["robot"];
+
+    if (!robot.IsMap()) {
+        throw std::runtime_error(
+            "Missing or invalid 'robot' section: " + config_path.string());
+    }
+
+    RobotConfig loaded_config;
+
+    loaded_config.default_policy =
+        robot["default_policy"].as<std::string>();
+
+    if (loaded_config.default_policy.empty()) {
+        throw std::runtime_error(
+            "Default policy name must not be empty");
+    }
+
+    if (robot["sensor_timeout_ms"].IsDefined()) {
+        const int timeout_ms = robot["sensor_timeout_ms"].as<int>();
+
+        if (timeout_ms <= 0) {
             throw std::runtime_error(
-                "No default position configured for policy joint: " + joint);
+                "sensor_timeout_ms must be a positive integer");
         }
 
-        if (action_scale_.find(joint) == action_scale_.end()) {
-            throw std::runtime_error(
-                "No action scale configured for policy joint: " + joint);
-        }
+        loaded_config.sensor_timeout =
+            std::chrono::milliseconds(timeout_ms);
+    }
 
-        if (joint_order_.find(joint) == joint_order_.end()) {
+    const auto read_joint_map =
+        [](const YAML::Node& section,
+           const std::string& section_name,
+           std::unordered_map<std::string, float>& destination)
+        {
+            if (!section.IsMap() || section.size() == 0) {
+                throw std::runtime_error(
+                    "Expected a non-empty map: " + section_name);
+            }
+
+            for (const auto& entry : section) {
+                const std::string joint =
+                    entry.first.as<std::string>();
+
+                const float value = entry.second.as<float>();
+
+                if (joint.empty() || !std::isfinite(value)) {
+                    throw std::runtime_error(
+                        "Invalid joint or value in " + section_name);
+                }
+
+                if (!destination.emplace(joint, value).second) {
+                    throw std::runtime_error(
+                        "Duplicate joint in " + section_name + ": " + joint);
+                }
+            }
+        };
+
+    read_joint_map(
+        robot["default_positions"],
+        "default_positions",
+        loaded_config.default_positions);
+
+    read_joint_map(
+        robot["action_scales"],
+        "action_scales",
+        loaded_config.action_scales);
+
+    if (loaded_config.default_positions.size() !=
+        loaded_config.action_scales.size())
+    {
+        throw std::runtime_error(
+            "Default positions and action scales must cover the same joints");
+    }
+
+    for (const auto& entry : loaded_config.default_positions) {
+        if (loaded_config.action_scales.find(entry.first) ==
+            loaded_config.action_scales.end())
+        {
             throw std::runtime_error(
-                "Policy joint is not present in joint_order_: " + joint);
+                "Missing action scale for joint: " + entry.first);
         }
     }
 
-    // ------------------------------------------------------------
-    // ROS subscriptions
-    // ------------------------------------------------------------
+    robot_config_ = std::move(loaded_config);
 
-    twist_sub_ = create_subscription<geometry_msgs::msg::Twist>(
-        "/cmd_vel",
-        10,
-        std::bind(&Inference::twist_callback, this, _1));
+    RCLCPP_INFO(
+        get_logger(),
+        "Loaded robot configuration for %zu joints",
+        robot_config_.default_positions.size());
+}
 
-    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
-        "/g1/imu/pelvis",
-        10,
-        std::bind(&Inference::imu_callback, this, _1));
+// -----------------------------------------------------------------------------
+// Configuración de la política
+// -----------------------------------------------------------------------------
 
-    joint_state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
-        "/g1/joint_states",
-        10,
-        std::bind(&Inference::joint_state_callback, this, _1));
+Inference::PolicyConfig Inference::load_policy_config(
+    const std::string& yaml_path)
+{
+    const YAML::Node config = YAML::LoadFile(yaml_path);
 
-    odometry_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-        "/g1/pelvis/odometry",
-        10,
-        std::bind(&Inference::odometry_callback, this, _1));
-
-    // ------------------------------------------------------------
-    // Publishers
-    // ------------------------------------------------------------
-
-    for (size_t i = 0; i < policy_joints_.size(); ++i) {
-        const std::string topic =
-            "/g1/cmd_pos/" + policy_joints_[i];
-
-        joint_publishers_[i] =
-            create_publisher<std_msgs::msg::Float64>(topic, 10);
+    if (!config.IsMap()) {
+        throw std::runtime_error(
+            "Policy configuration must be a map: " + yaml_path);
     }
 
-    // ------------------------------------------------------------
-    // ONNX Runtime
-    // ------------------------------------------------------------
+    PolicyConfig policy;
+
+    policy.name = config["name"].as<std::string>();
+    policy.model_path = config["model"].as<std::string>();
+
+    policy.controlled_joints =
+        config["controlled_joints"].as<std::vector<std::string>>();
+
+    policy.observation_order =
+        config["observation_order"].as<std::vector<std::string>>();
+
+    if (config["frequency_hz"].IsDefined()) {
+        policy.frequency_hz = config["frequency_hz"].as<double>();
+    }
+
+    if (config["input_name"].IsDefined()) {
+        policy.input_name = config["input_name"].as<std::string>();
+    }
+
+    if (config["output_name"].IsDefined()) {
+        policy.output_name = config["output_name"].as<std::string>();
+    }
+
+    if (config["observed_joints"].IsDefined()) {
+        policy.observed_joints =
+            config["observed_joints"].as<std::vector<std::string>>();
+    } else {
+        policy.observed_joints = policy.controlled_joints;
+    }
+
+    if (policy.name.empty() ||
+        policy.model_path.empty() ||
+        policy.input_name.empty() ||
+        policy.output_name.empty() ||
+        policy.controlled_joints.empty() ||
+        policy.observed_joints.empty() ||
+        policy.observation_order.empty())
+    {
+        throw std::runtime_error(
+            "Policy configuration contains empty fields: " + yaml_path);
+    }
+
+    if (!std::isfinite(policy.frequency_hz) ||
+        policy.frequency_hz <= 0.0)
+    {
+        throw std::runtime_error(
+            "Policy frequency must be finite and positive: " + yaml_path);
+    }
+
+    return policy;
+}
+
+void Inference::load_default_policy()
+{
+    namespace fs = std::filesystem;
+
+    const fs::path package_path =
+        ament_index_cpp::get_package_share_directory("g1_locomotion");
+
+    const fs::path config_directory = package_path / "config";
+
+    if (!fs::is_directory(config_directory)) {
+        throw std::runtime_error(
+            "Policy configuration directory not found: " +
+            config_directory.string());
+    }
+
+    std::vector<fs::path> yaml_files;
+
+    for (const auto& entry : fs::directory_iterator(config_directory)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+
+        const fs::path path = entry.path();
+        const std::string extension = path.extension().string();
+
+        if ((extension == ".yaml" || extension == ".yml") &&
+            path.filename() != "robot.yaml")
+        {
+            yaml_files.push_back(path);
+        }
+    }
+
+    std::sort(yaml_files.begin(), yaml_files.end());
+
+    fs::path selected_path;
+
+    // Localizar el YAML por su campo "name", no por el nombre del archivo.
+    for (const auto& yaml_path : yaml_files) {
+        const YAML::Node config =
+            YAML::LoadFile(yaml_path.string());
+
+        if (!config.IsMap()) {
+            throw std::runtime_error(
+                "Policy configuration must be a map: " +
+                yaml_path.string());
+        }
+
+        const std::string name = config["name"].as<std::string>();
+
+        if (name != robot_config_.default_policy) {
+            continue;
+        }
+
+        if (!selected_path.empty()) {
+            throw std::runtime_error(
+                "Duplicate default policy name: " +
+                robot_config_.default_policy);
+        }
+
+        selected_path = yaml_path;
+    }
+
+    if (selected_path.empty()) {
+        throw std::runtime_error(
+            "Default policy configuration not found: " +
+            robot_config_.default_policy);
+    }
+
+    PolicyConfig policy = load_policy_config(selected_path.string());
+
+    validate_policy_joints(policy);
+    validate_observation_order(policy);
+
+    policy.observation_size = calculate_observation_size(policy);
+
+    // Resolver las rutas relativas desde el directorio share del paquete.
+    fs::path model_path(policy.model_path);
+
+    if (model_path.is_relative()) {
+        model_path = package_path / model_path;
+    }
+
+    if (!fs::is_regular_file(model_path)) {
+        throw std::runtime_error(
+            "Policy model file not found: " + model_path.string());
+    }
+
+    policy.model_path = model_path.string();
+    policy_config_ = std::move(policy);
+
+    RCLCPP_INFO(
+        get_logger(),
+        "Loaded default policy configuration: '%s'",
+        policy_config_.name.c_str());
+}
+
+void Inference::validate_policy_joints(
+    const PolicyConfig& policy) const
+{
+    const auto validate_list =
+        [this, &policy](
+            const std::vector<std::string>& joints,
+            const std::string& list_name,
+            bool requires_action_scale)
+        {
+            std::unordered_set<std::string> seen;
+
+            for (const auto& joint : joints) {
+                if (!seen.insert(joint).second) {
+                    throw std::runtime_error(
+                        "Policy '" + policy.name +
+                        "': duplicate joint in " + list_name + ": " + joint);
+                }
+
+                if (robot_config_.default_positions.find(joint) ==
+                    robot_config_.default_positions.end())
+                {
+                    throw std::runtime_error(
+                        "Policy '" + policy.name +
+                        "': missing default position for joint: " + joint);
+                }
+
+                if (requires_action_scale &&
+                    robot_config_.action_scales.find(joint) ==
+                    robot_config_.action_scales.end())
+                {
+                    throw std::runtime_error(
+                        "Policy '" + policy.name +
+                        "': missing action scale for joint: " + joint);
+                }
+            }
+        };
+
+    validate_list(policy.observed_joints, "observed_joints", false);
+    validate_list(policy.controlled_joints, "controlled_joints", true);
+}
+
+void Inference::validate_observation_order(
+    const PolicyConfig& policy) const
+{
+    static const std::unordered_set<std::string> supported_blocks{
+        "base_linear_velocity",
+        "base_angular_velocity",
+        "projected_gravity",
+        "relative_joint_positions",
+        "joint_velocities",
+        "previous_actions",
+        "velocity_command"
+    };
+
+    std::unordered_set<std::string> seen;
+
+    for (const auto& block : policy.observation_order) {
+        if (supported_blocks.find(block) == supported_blocks.end()) {
+            throw std::runtime_error(
+                "Policy '" + policy.name +
+                "': unsupported observation block: " + block);
+        }
+
+        if (!seen.insert(block).second) {
+            throw std::runtime_error(
+                "Policy '" + policy.name +
+                "': duplicate observation block: " + block);
+        }
+    }
+}
+
+std::size_t Inference::calculate_observation_size(
+    const PolicyConfig& policy) const
+{
+    std::size_t size = 0;
+
+    for (const auto& block : policy.observation_order) {
+        if (block == "relative_joint_positions" ||
+            block == "joint_velocities")
+        {
+            size += policy.observed_joints.size();
+        }
+        else if (block == "previous_actions") {
+            size += policy.controlled_joints.size();
+        }
+        else if (block == "base_linear_velocity" ||
+                 block == "base_angular_velocity" ||
+                 block == "projected_gravity" ||
+                 block == "velocity_command")
+        {
+            size += 3;
+        }
+        else {
+            throw std::runtime_error(
+                "Cannot calculate size for observation block: " + block);
+        }
+    }
+
+    return size;
+}
+
+// -----------------------------------------------------------------------------
+// Modelo ONNX y buffers
+// -----------------------------------------------------------------------------
+
+void Inference::load_policy_model()
+{
+    const auto& policy = policy_config_;
 
     session_options_.SetIntraOpNumThreads(1);
 
     session_options_.SetGraphOptimizationLevel(
         GraphOptimizationLevel::ORT_ENABLE_ALL);
 
-    const std::string package_path =
-        ament_index_cpp::get_package_share_directory(
-            "g1_locomotion");
+    PolicyRuntime runtime;
 
-    const std::string model_path =
-        package_path + model;
-
-    session_ = std::make_unique<Ort::Session>(
-        env_,
-        model_path.c_str(),
+    runtime.session = std::make_unique<Ort::Session>(
+        ort_env_,
+        policy.model_path.c_str(),
         session_options_);
 
-    // ------------------------------------------------------------
-    // Inference timer
-    // ------------------------------------------------------------
+    auto& session = *runtime.session;
 
-    timer_ = create_wall_timer(
-        20ms,
-        std::bind(&Inference::inference_cycle, this));
+    if (session.GetInputCount() != 1 ||
+        session.GetOutputCount() != 1)
+    {
+        throw std::runtime_error(
+            "Expected exactly one ONNX input and one output");
+    }
+
+    Ort::AllocatorWithDefaultOptions allocator;
+
+    const auto input_name =
+        session.GetInputNameAllocated(0, allocator);
+
+    const auto output_name =
+        session.GetOutputNameAllocated(0, allocator);
+
+    if (policy.input_name != input_name.get() ||
+        policy.output_name != output_name.get())
+    {
+        throw std::runtime_error(
+            "ONNX input/output names do not match the YAML configuration");
+    }
+
+    const auto validate_tensor =
+        [](const Ort::TypeInfo& type_info,
+           std::size_t expected_size,
+           const std::string& label)
+        {
+            if (type_info.GetONNXType() != ONNX_TYPE_TENSOR) {
+                throw std::runtime_error(label + " must be a tensor");
+            }
+
+            const auto tensor_info =
+                type_info.GetTensorTypeAndShapeInfo();
+
+            if (tensor_info.GetElementType() !=
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+            {
+                throw std::runtime_error(label + " must use float32");
+            }
+
+            const auto shape = tensor_info.GetShape();
+
+            if (shape.size() != 2) {
+                throw std::runtime_error(
+                    label + " must have shape [batch, size]");
+            }
+
+            if ((shape[0] != 1 && shape[0] != -1) ||
+                shape[1] != static_cast<std::int64_t>(expected_size))
+            {
+                throw std::runtime_error(
+                    label + " dimensions do not match the policy");
+            }
+        };
+
+    validate_tensor(
+        session.GetInputTypeInfo(0),
+        policy.observation_size,
+        "Input");
+
+    validate_tensor(
+        session.GetOutputTypeInfo(0),
+        policy.controlled_joints.size(),
+        "Output");
+
+    const auto action_count = policy.controlled_joints.size();
+
+    runtime.previous_actions.assign(action_count, 0.0f);
+    runtime.actions.assign(action_count, 0.0f);
+    runtime.position_targets.assign(action_count, 0.0);
+    runtime.observation.assign(policy.observation_size, 0.0f);
+
+    policy_runtime_ = std::move(runtime);
+
+    RCLCPP_INFO(
+        get_logger(),
+        "Loaded ONNX model: '%s'",
+        policy.model_path.c_str());
 }
 
-void
-Inference::twist_callback(const geometry_msgs::msg::Twist::ConstSharedPtr twist)
+// -----------------------------------------------------------------------------
+// Publicadores
+// -----------------------------------------------------------------------------
+
+void Inference::create_joint_publishers()
 {
-    cmd_vel_[0] = twist->linear.x;
-    cmd_vel_[1] = twist->linear.y;
-    cmd_vel_[2] = twist->angular.z; 
-}
+    for (const auto& joint : policy_config_.controlled_joints) {
+        const std::string topic = "/g1/cmd_pos/" + joint;
 
-void
-Inference::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr imu)
-{
-    imu_ang_[0] = imu->angular_velocity.x;
-    imu_ang_[1] = imu->angular_velocity.y;
-    imu_ang_[2] = imu->angular_velocity.z;
+        auto publisher = create_publisher<std_msgs::msg::Float64>(
+            topic,
+            rclcpp::QoS(1).reliable().durability_volatile());
 
-    tf2::Quaternion q(
-        imu->orientation.x,
-        imu->orientation.y,
-        imu->orientation.z,
-        imu->orientation.w
-    );
-
-    tf2::Matrix3x3 R(q);
-
-    tf2::Vector3 g_world(0.0, 0.0, -1.0);
-
-    tf2::Vector3 g_robot = R.transpose() * g_world;
-
-    gravity_[0] = g_robot.x();
-    gravity_[1] = g_robot.y();
-    gravity_[2] = g_robot.z();
-}
-
-void
-Inference::odometry_callback(const nav_msgs::msg::Odometry::ConstSharedPtr odometry)
-{
-    imu_lin_[0] = odometry->twist.twist.linear.x;
-    imu_lin_[1] = odometry->twist.twist.linear.y;
-    imu_lin_[2] = odometry->twist.twist.linear.z;
-}
-
-void
-Inference::joint_state_callback(
-    const sensor_msgs::msg::JointState::ConstSharedPtr joint_state)
-{
-    // for (size_t i = 0; i < joint_state->name.size(); ++i) {
-    //     const auto& joint_name = joint_state->name[i];
-
-    //     auto order_it = joint_order_.find(joint_name);
-    //     if (order_it == joint_order_.end()) {
-    //         continue;
-    //     }
-
-    //     const size_t index = order_it->second;
-
-    //     auto default_it = default_pos_.find(joint_name);
-    //     if (default_it == default_pos_.end()) {
-    //         RCLCPP_WARN(
-    //             get_logger(),
-    //             "No default position configured for joint '%s'",
-    //             joint_name.c_str());
-    //         continue;
-    //     }
-
-    //     if (i < joint_state->position.size()) {
-    //         pos_[index] =
-    //             joint_state->position[i] - default_it->second;
-    //     }
-
-    //     if (i < joint_state->velocity.size()) {
-    //         vel_[index] = joint_state->velocity[i];
-    //     }
-    // }
-
-    for (size_t policy_idx = 0; policy_idx < policy_joints_.size(); ++policy_idx) {
-
-        const auto& joint_name = policy_joints_[policy_idx];
-
-        // Buscar el joint en el mensaje de JointState
-        auto it = std::find(
-            joint_state->name.begin(),
-            joint_state->name.end(),
-            joint_name);
-
-        if (it == joint_state->name.end()) {
-            RCLCPP_WARN_THROTTLE(
-                get_logger(),
-                *get_clock(),
-                2000,
-                "Joint '%s' not found in JointState",
-                joint_name.c_str());
-            continue;
-        }
-
-        const size_t msg_idx =
-            std::distance(joint_state->name.begin(), it);
-
-        // Default position
-        auto default_it = default_pos_.find(joint_name);
-
-        if (default_it == default_pos_.end()) {
-            RCLCPP_WARN_THROTTLE(
-                get_logger(),
-                *get_clock(),
-                2000,
-                "No default position for joint '%s'",
-                joint_name.c_str());
-            continue;
-        }
-
-        // Posición relativa al default
-        if (msg_idx < joint_state->position.size()) {
-            pos_[policy_idx] =
-                static_cast<float>(
-                    joint_state->position[msg_idx] -
-                    default_it->second);
-        }
-
-        // Velocidad
-        if (msg_idx < joint_state->velocity.size()) {
-            vel_[policy_idx] =
-                static_cast<float>(
-                    joint_state->velocity[msg_idx]);
-        }
+        joint_publishers_.emplace(joint, std::move(publisher));
     }
 }
 
-void
-Inference::inference_cycle()
+// -----------------------------------------------------------------------------
+// Callbacks
+// -----------------------------------------------------------------------------
+
+void Inference::twist_callback(
+    const geometry_msgs::msg::Twist::ConstSharedPtr msg)
 {
-    std::vector<float> obs;
-
-    obs.reserve(
-        imu_lin_.size() +
-        imu_ang_.size() +
-        gravity_.size() +
-        pos_.size() +
-        vel_.size() +
-        previous_inference_.size() +
-        cmd_vel_.size());
-
-    // ------------------------------------------------------------
-    // Observation
-    //
-    // This order must match the policy training.
-    // ------------------------------------------------------------
-
-    obs.insert(obs.end(), imu_lin_.begin(), imu_lin_.end());
-    obs.insert(obs.end(), imu_ang_.begin(), imu_ang_.end());
-    obs.insert(obs.end(), gravity_.begin(), gravity_.end());
-
-    // 29 joint positions
-    obs.insert(obs.end(), pos_.begin(), pos_.end());
-
-    // 29 joint velocities
-    obs.insert(obs.end(), vel_.begin(), vel_.end());
-
-    // Previous raw network action
-    obs.insert(
-        obs.end(),
-        previous_inference_.begin(),
-        previous_inference_.end());
-
-    // Commanded velocity
-    obs.insert(obs.end(), cmd_vel_.begin(), cmd_vel_.end());
-
-    // RCLCPP_INFO_THROTTLE(
-    //     get_logger(),
-    //     *get_clock(),
-    //     1000,
-    //     "sizes: lin=%zu ang=%zu gravity=%zu pos=%zu vel=%zu prev=%zu cmd=%zu",
-    //     imu_lin_.size(),
-    //     imu_ang_.size(),
-    //     gravity_.size(),
-    //     pos_.size(),
-    //     vel_.size(),
-    //     previous_inference_.size(),
-    //     cmd_vel_.size());
-        
-    // RCLCPP_INFO_THROTTLE(
-    //     get_logger(),
-    //     *get_clock(),
-    //     1000,
-    //     "obs size=%zu | lin=(%.3f %.3f %.3f) | ang=(%.3f %.3f %.3f) | "
-    //     "grav=(%.3f %.3f %.3f) | cmd=(%.3f %.3f %.3f)",
-    //     obs.size(),
-    //     obs[0], obs[1], obs[2],
-    //     obs[3], obs[4], obs[5],
-    //     obs[6], obs[7], obs[8],
-    //     obs[82], obs[83], obs[84]);
-
-    // ------------------------------------------------------------
-    // ONNX input
-    // ------------------------------------------------------------
-
-    const std::array<int64_t, 2> input_shape{
-        1,
-        static_cast<int64_t>(obs.size())
+    const std::array<double, 3> command{
+        msg->linear.x,
+        msg->linear.y,
+        msg->angular.z
     };
 
-    const Ort::MemoryInfo memory_info =
-        Ort::MemoryInfo::CreateCpu(
-            OrtArenaAllocator,
-            OrtMemTypeDefault);
+    if (!std::all_of(command.begin(), command.end(), is_float32)) {
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Invalid velocity command; keeping the previous command");
+        return;
+    }
 
-    Ort::Value input_tensor =
-        Ort::Value::CreateTensor<float>(
-            memory_info,
-            obs.data(),
-            obs.size(),
-            input_shape.data(),
-            input_shape.size());
+    for (std::size_t i = 0; i < command.size(); ++i) {
+        velocity_command_[i] = static_cast<float>(command[i]);
+    }
+}
 
-    const char* input_names[] = {"obs"};
-    const char* output_names[] = {"actions"};
+void Inference::imu_callback(
+    const sensor_msgs::msg::Imu::ConstSharedPtr msg)
+{
+    const auto received_at = std::chrono::steady_clock::now();
 
-    // RCLCPP_INFO(
-    //     get_logger(),
-    //     "OBS: %s",
-    //     [&]() {
-    //         std::ostringstream ss;
-    //         for (size_t i = 0; i < obs.size(); ++i) {
-    //             ss << obs[i];
-    //             if (i + 1 < obs.size()) ss << ", ";
-    //         }
-    //         return ss.str();
-    //     }().c_str()
-    // );
+    imu_measurement_.angular_velocity_valid = false;
+    imu_measurement_.projected_gravity_valid = false;
 
-    auto output_tensors = session_->Run(
+    const std::array<double, 3> angular_velocity{
+        msg->angular_velocity.x,
+        msg->angular_velocity.y,
+        msg->angular_velocity.z
+    };
+
+    if (msg->angular_velocity_covariance[0] != -1.0 &&
+        std::all_of(
+            angular_velocity.begin(),
+            angular_velocity.end(),
+            is_float32))
+    {
+        for (std::size_t i = 0; i < angular_velocity.size(); ++i) {
+            imu_measurement_.angular_velocity[i] =
+                static_cast<float>(angular_velocity[i]);
+        }
+
+        imu_measurement_.angular_velocity_updated_at = received_at;
+        imu_measurement_.angular_velocity_valid = true;
+    }
+
+    const auto& orientation = msg->orientation;
+
+    const double norm = std::hypot(
+        std::hypot(orientation.x, orientation.y),
+        std::hypot(orientation.z, orientation.w));
+
+    if (msg->orientation_covariance[0] != -1.0 &&
+        std::isfinite(norm) && norm > 1e-12)
+    {
+        const tf2::Quaternion quaternion(
+            orientation.x / norm,
+            orientation.y / norm,
+            orientation.z / norm,
+            orientation.w / norm);
+
+        const tf2::Matrix3x3 rotation(quaternion);
+        const tf2::Vector3 gravity_world(0.0, 0.0, -1.0);
+
+        const tf2::Vector3 gravity_base =
+            rotation.transpose() * gravity_world;
+
+        imu_measurement_.projected_gravity = {
+            static_cast<float>(gravity_base.x()),
+            static_cast<float>(gravity_base.y()),
+            static_cast<float>(gravity_base.z())
+        };
+
+        imu_measurement_.projected_gravity_updated_at = received_at;
+        imu_measurement_.projected_gravity_valid = true;
+    }
+
+    if (!imu_measurement_.angular_velocity_valid ||
+        !imu_measurement_.projected_gravity_valid)
+    {
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "IMU observation unavailable: angular_velocity_valid=%d, "
+            "projected_gravity_valid=%d",
+            static_cast<int>(imu_measurement_.angular_velocity_valid),
+            static_cast<int>(imu_measurement_.projected_gravity_valid));
+    }
+}
+
+void Inference::odometry_callback(
+    const nav_msgs::msg::Odometry::ConstSharedPtr msg)
+{
+    base_velocity_measurement_.valid = false;
+
+    const auto& linear = msg->twist.twist.linear;
+
+    const std::array<double, 3> velocity{
+        linear.x,
+        linear.y,
+        linear.z
+    };
+
+    if (!std::all_of(velocity.begin(), velocity.end(), is_float32)) {
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Odometry contains invalid base linear velocity");
+        return;
+    }
+
+    for (std::size_t i = 0; i < velocity.size(); ++i) {
+        base_velocity_measurement_.linear_velocity[i] =
+            static_cast<float>(velocity[i]);
+    }
+
+    base_velocity_measurement_.last_update =
+        std::chrono::steady_clock::now();
+
+    base_velocity_measurement_.valid = true;
+}
+
+void Inference::joint_state_callback(
+    const sensor_msgs::msg::JointState::ConstSharedPtr msg)
+{
+    const auto invalidate_measurements = [this]()
+    {
+        for (auto& entry : joint_measurements_) {
+            entry.second.valid = false;
+        }
+    };
+
+    if (msg->position.size() != msg->name.size() ||
+        msg->velocity.size() != msg->name.size())
+    {
+        invalidate_measurements();
+
+        RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "JointState must provide position and velocity for every name");
+        return;
+    }
+
+    std::unordered_set<std::string> seen;
+
+    for (const auto& name : msg->name) {
+        if (!seen.insert(name).second) {
+            invalidate_measurements();
+
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "JointState contains duplicate joint names");
+            return;
+        }
+    }
+
+    const auto received_at = std::chrono::steady_clock::now();
+
+    for (std::size_t i = 0; i < msg->name.size(); ++i) {
+        auto it = joint_measurements_.find(msg->name[i]);
+
+        if (it == joint_measurements_.end()) {
+            continue;
+        }
+
+        auto& measurement = it->second;
+
+        if (!std::isfinite(msg->position[i]) ||
+            !std::isfinite(msg->velocity[i]))
+        {
+            measurement.valid = false;
+
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Non-finite measurement for joint '%s'",
+                msg->name[i].c_str());
+            continue;
+        }
+
+        measurement.position = msg->position[i];
+        measurement.velocity = msg->velocity[i];
+        measurement.last_update = received_at;
+        measurement.valid = true;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Disponibilidad de las observaciones
+// -----------------------------------------------------------------------------
+
+bool Inference::observations_ready() const
+{
+    using Clock = std::chrono::steady_clock;
+
+    const auto now = Clock::now();
+    const auto max_age = robot_config_.sensor_timeout;
+
+    const auto is_recent =
+        [now, max_age](bool valid, Clock::time_point updated_at)
+        {
+            return valid &&
+                   updated_at <= now &&
+                   now - updated_at <= max_age;
+        };
+
+    for (const auto& block : policy_config_.observation_order) {
+        if (block == "base_linear_velocity") {
+            if (!is_recent(
+                    base_velocity_measurement_.valid,
+                    base_velocity_measurement_.last_update))
+            {
+                return false;
+            }
+        }
+        else if (block == "base_angular_velocity") {
+            if (!is_recent(
+                    imu_measurement_.angular_velocity_valid,
+                    imu_measurement_.angular_velocity_updated_at))
+            {
+                return false;
+            }
+        }
+        else if (block == "projected_gravity") {
+            if (!is_recent(
+                    imu_measurement_.projected_gravity_valid,
+                    imu_measurement_.projected_gravity_updated_at))
+            {
+                return false;
+            }
+        }
+        else if (block == "relative_joint_positions" ||
+                 block == "joint_velocities")
+        {
+            for (const auto& joint : policy_config_.observed_joints) {
+                const auto& measurement = joint_measurements_.at(joint);
+
+                if (!is_recent(
+                        measurement.valid,
+                        measurement.last_update))
+                {
+                    return false;
+                }
+            }
+        }
+        else if (block == "previous_actions" ||
+                 block == "velocity_command")
+        {
+            continue;
+        }
+        else {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Construcción de la observación
+// -----------------------------------------------------------------------------
+
+void Inference::build_observation()
+{
+    const auto& policy = policy_config_;
+    auto& runtime = policy_runtime_;
+    auto& observation = runtime.observation;
+
+    observation.clear();
+
+    const auto append_value =
+        [&observation](double value)
+        {
+            if (!is_float32(value)) {
+                throw std::runtime_error(
+                    "Observation contains a value not representable as float32");
+            }
+
+            observation.push_back(static_cast<float>(value));
+        };
+
+    const auto append_values =
+        [&append_value](const auto& values)
+        {
+            for (const auto value : values) {
+                append_value(value);
+            }
+        };
+
+    for (const auto& block : policy.observation_order) {
+        if (block == "base_linear_velocity") {
+            append_values(base_velocity_measurement_.linear_velocity);
+        }
+        else if (block == "base_angular_velocity") {
+            append_values(imu_measurement_.angular_velocity);
+        }
+        else if (block == "projected_gravity") {
+            append_values(imu_measurement_.projected_gravity);
+        }
+        else if (block == "relative_joint_positions") {
+            for (const auto& joint : policy.observed_joints) {
+                const double relative_position =
+                    joint_measurements_.at(joint).position -
+                    robot_config_.default_positions.at(joint);
+
+                append_value(relative_position);
+            }
+        }
+        else if (block == "joint_velocities") {
+            for (const auto& joint : policy.observed_joints) {
+                append_value(joint_measurements_.at(joint).velocity);
+            }
+        }
+        else if (block == "previous_actions") {
+            if (runtime.previous_actions.size() !=
+                policy.controlled_joints.size())
+            {
+                throw std::runtime_error(
+                    "Previous action buffer size mismatch");
+            }
+
+            append_values(runtime.previous_actions);
+        }
+        else if (block == "velocity_command") {
+            append_values(velocity_command_);
+        }
+        else {
+            throw std::runtime_error(
+                "Unsupported observation block: " + block);
+        }
+    }
+
+    if (observation.size() != policy.observation_size) {
+        throw std::runtime_error("Observation size mismatch");
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Inferencia ONNX
+// -----------------------------------------------------------------------------
+
+void Inference::compute_actions()
+{
+    const auto& policy = policy_config_;
+    auto& runtime = policy_runtime_;
+
+    if (!runtime.session) {
+        throw std::runtime_error("Missing ONNX session");
+    }
+
+    build_observation();
+
+    const std::array<std::int64_t, 2> input_shape{
+        1,
+        static_cast<std::int64_t>(runtime.observation.size())
+    };
+
+    const auto memory_info = Ort::MemoryInfo::CreateCpu(
+        OrtArenaAllocator,
+        OrtMemTypeDefault);
+
+    auto input_tensor = Ort::Value::CreateTensor<float>(
+        memory_info,
+        runtime.observation.data(),
+        runtime.observation.size(),
+        input_shape.data(),
+        input_shape.size());
+
+    const char* input_names[]{policy.input_name.c_str()};
+    const char* output_names[]{policy.output_name.c_str()};
+
+    auto outputs = runtime.session->Run(
         Ort::RunOptions{nullptr},
         input_names,
         &input_tensor,
@@ -354,91 +977,141 @@ Inference::inference_cycle()
         output_names,
         1);
 
-    float* raw_action =
-        output_tensors[0].GetTensorMutableData<float>();
+    if (outputs.size() != 1 || !outputs[0].IsTensor()) {
+        throw std::runtime_error("Expected one output tensor");
+    }
 
-    
-    
-    // RCLCPP_INFO_THROTTLE(
-    //     get_logger(),
-    //     *get_clock(),
-    //     1000,
-    //     "actions: "
-    //     "%.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f "
-    //     "%.3f %.3f %.3f %.3f %.3f %.3f %.3f",
-    //     raw_action[0],
-    //     raw_action[1],
-    //     raw_action[2],
-    //     raw_action[3],
-    //     raw_action[4],
-    //     raw_action[5],
-    //     raw_action[6],
-    //     raw_action[7],
-    //     raw_action[8],
-    //     raw_action[9],
-    //     raw_action[10],
-    //     raw_action[11],
-    //     raw_action[12],
-    //     raw_action[13],
-    //     raw_action[14]);
-    
-    
-    // ------------------------------------------------------------
-    // Store raw action for next observation
-    // ------------------------------------------------------------
+    const auto output_info = outputs[0].GetTensorTypeAndShapeInfo();
+
+    if (output_info.GetElementType() !=
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+    {
+        throw std::runtime_error("Expected float32 actions");
+    }
+
+    const auto output_shape = output_info.GetShape();
+    const auto action_count = policy.controlled_joints.size();
+
+    if (output_shape.size() != 2 ||
+        output_shape[0] != 1 ||
+        output_shape[1] != static_cast<std::int64_t>(action_count))
+    {
+        throw std::runtime_error("Unexpected action tensor shape");
+    }
+
+    const float* actions = outputs[0].GetTensorData<float>();
+
+    // Validar todas las acciones antes de actualizar los buffers.
+    for (std::size_t i = 0; i < action_count; ++i) {
+        if (!std::isfinite(actions[i])) {
+            throw std::runtime_error("Non-finite action returned by policy");
+        }
+    }
+
+    if (runtime.actions.size() != action_count ||
+        runtime.previous_actions.size() != action_count)
+    {
+        throw std::runtime_error("Action buffer size mismatch");
+    }
 
     std::copy(
-        raw_action,
-        raw_action + policy_joints_.size(),
-        previous_inference_.begin());
+        actions,
+        actions + action_count,
+        runtime.actions.begin());
+}
 
-    // ------------------------------------------------------------
-    // Convert actions to joint positions and publish
-    // ------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// Conversión de acciones a posiciones
+// -----------------------------------------------------------------------------
 
-    for (size_t i = 0; i < policy_joints_.size(); ++i) {
+void Inference::prepare_joint_targets()
+{
+    const auto& policy = policy_config_;
+    auto& runtime = policy_runtime_;
 
-        const std::string& joint = policy_joints_[i];
+    const auto joint_count = policy.controlled_joints.size();
 
-        const float position =
-            default_pos_.at(joint) +
-            raw_action[i] * action_scale_.at(joint);
+    if (runtime.actions.size() != joint_count ||
+        runtime.position_targets.size() != joint_count)
+    {
+        throw std::runtime_error("Command buffer size mismatch");
+    }
+
+    // Preparar y validar todas las posiciones antes de publicar.
+    for (std::size_t i = 0; i < joint_count; ++i) {
+        const auto& joint = policy.controlled_joints[i];
+
+        const double reference =
+            robot_config_.default_positions.at(joint);
+
+        const double scale =
+            robot_config_.action_scales.at(joint);
+
+        const double target =
+            reference + static_cast<double>(runtime.actions[i]) * scale;
+
+        if (!std::isfinite(target)) {
+            throw std::runtime_error(
+                "Non-finite position target for joint: " + joint);
+        }
+
+        const auto publisher = joint_publishers_.find(joint);
+
+        if (publisher == joint_publishers_.end() || !publisher->second) {
+            throw std::runtime_error(
+                "Missing position publisher for joint: " + joint);
+        }
+
+        runtime.position_targets[i] = target;
+    }
+}
+
+void Inference::publish_joint_targets()
+{
+    for (std::size_t i = 0;
+         i < policy_config_.controlled_joints.size();
+         ++i)
+    {
+        const auto& joint = policy_config_.controlled_joints[i];
 
         std_msgs::msg::Float64 msg;
-        msg.data = position;
+        msg.data = policy_runtime_.position_targets.at(i);
 
-        joint_publishers_[i]->publish(msg);
+        joint_publishers_.at(joint)->publish(msg);
     }
-
-    // RCLCPP_INFO_THROTTLE(
-    //     get_logger(),
-    //     *get_clock(),
-    //     1000,
-    //     "target: %.3f %.3f %.3f %.3f %.3f %.3f ...",
-    //     default_pos_.at(policy_joints_[0]) +
-    //         raw_action[0] * action_scale_.at(policy_joints_[0]),
-    //     default_pos_.at(policy_joints_[1]) +
-    //         raw_action[1] * action_scale_.at(policy_joints_[1]),
-    //     default_pos_.at(policy_joints_[2]) +
-    //         raw_action[2] * action_scale_.at(policy_joints_[2]),
-    //     default_pos_.at(policy_joints_[3]) +
-    //         raw_action[3] * action_scale_.at(policy_joints_[3]),
-    //     default_pos_.at(policy_joints_[4]) +
-    //         raw_action[4] * action_scale_.at(policy_joints_[4]),
-    //     default_pos_.at(policy_joints_[5]) +
-    //         raw_action[5] * action_scale_.at(policy_joints_[5]));
-
-    // RCLCPP_INFO_THROTTLE(
-    //     get_logger(),
-    //     *get_clock(),
-    //     1000,
-    //     "obs size=%zu | lin=(%.3f %.3f %.3f) | ang=(%.3f %.3f %.3f) | "
-    //     "grav=(%.3f %.3f %.3f) | cmd=(%.3f %.3f %.3f)",
-    //     obs.size(),
-    //     obs[0], obs[1], obs[2],
-    //     obs[3], obs[4], obs[5],
-    //     obs[6], obs[7], obs[8],
-    //     obs[82], obs[83], obs[84]);
-    }
-
 }
+
+// -----------------------------------------------------------------------------
+// Ciclo de control
+// -----------------------------------------------------------------------------
+
+void Inference::inference_cycle()
+{
+    try {
+        if (!observations_ready()) {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Waiting for valid and recent sensor observations");
+            return;
+        }
+
+        compute_actions();
+        prepare_joint_targets();
+        publish_joint_targets();
+
+        // Guardar la acción sin escalar para la siguiente observación.
+        std::copy(
+            policy_runtime_.actions.begin(),
+            policy_runtime_.actions.end(),
+            policy_runtime_.previous_actions.begin());
+    }
+    catch (const std::exception& error) {
+        RCLCPP_ERROR_THROTTLE(
+            get_logger(), *get_clock(), 2000,
+            "Inference cycle failed for policy '%s': %s",
+            policy_config_.name.c_str(),
+            error.what());
+    }
+}
+
+}  // namespace g1_locomotion

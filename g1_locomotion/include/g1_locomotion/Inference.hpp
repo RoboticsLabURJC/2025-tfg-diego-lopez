@@ -9,14 +9,15 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "std_msgs/msg/float64.hpp"
 
-#include <unordered_map>
-#include <string>
-
 #include <onnxruntime_cxx_api.h>
 
-// elbows
-#include <random>
-
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace g1_locomotion
 {
@@ -27,199 +28,152 @@ public:
     Inference();
 
 private:
-    const std::string model = "/policies/walk_box_pos_v2.onnx";
+    // Configuración compartida obtenida de robot.yaml.
+    struct RobotConfig
+    {
+        std::string default_policy;
+        std::chrono::milliseconds sensor_timeout{200};
 
-    void twist_callback(const geometry_msgs::msg::Twist::ConstSharedPtr twist);
-    void imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr imu);
-    void joint_state_callback(const sensor_msgs::msg::JointState::ConstSharedPtr joint_state);
-    void odometry_callback(const nav_msgs::msg::Odometry::ConstSharedPtr odometry);
+        std::unordered_map<std::string, float> default_positions;
+        std::unordered_map<std::string, float> action_scales;
+    };
 
+    // Configuración obtenida del YAML de la política predeterminada.
+    struct PolicyConfig
+    {
+        std::string name;
+        std::string model_path;
+        double frequency_hz{50.0};
+
+        std::string input_name{"obs"};
+        std::string output_name{"actions"};
+
+        std::vector<std::string> controlled_joints;
+        std::vector<std::string> observed_joints;
+        std::vector<std::string> observation_order;
+
+        std::size_t observation_size{0};
+    };
+
+    // Modelo y buffers de la única política ejecutada.
+    struct PolicyRuntime
+    {
+        std::unique_ptr<Ort::Session> session;
+
+        std::vector<float> observation;
+        std::vector<float> previous_actions;
+        std::vector<float> actions;
+
+        std::vector<double> position_targets;
+    };
+
+    struct JointMeasurement
+    {
+        double position{0.0};
+        double velocity{0.0};
+        bool valid{false};
+
+        std::chrono::steady_clock::time_point last_update{};
+    };
+
+    struct ImuMeasurement
+    {
+        std::array<float, 3> angular_velocity{};
+        std::array<float, 3> projected_gravity{};
+
+        bool angular_velocity_valid{false};
+        bool projected_gravity_valid{false};
+
+        std::chrono::steady_clock::time_point
+            angular_velocity_updated_at{};
+
+        std::chrono::steady_clock::time_point
+            projected_gravity_updated_at{};
+    };
+
+    struct BaseVelocityMeasurement
+    {
+        std::array<float, 3> linear_velocity{};
+        bool valid{false};
+
+        std::chrono::steady_clock::time_point last_update{};
+    };
+
+    // Carga y validación de la configuración.
+    void load_robot_config();
+
+    PolicyConfig load_policy_config(const std::string& yaml_path);
+
+    void load_default_policy();
+
+    void validate_policy_joints(const PolicyConfig& policy) const;
+
+    void validate_observation_order(const PolicyConfig& policy) const;
+
+    std::size_t calculate_observation_size(
+        const PolicyConfig& policy) const;
+
+    void load_policy_model();
+
+    // Preparación y ejecución de la inferencia.
+    void create_joint_publishers();
+    bool observations_ready() const;
+    void build_observation();
+    void compute_actions();
+    void prepare_joint_targets();
+    void publish_joint_targets();
     void inference_cycle();
 
-    std::array<float, 3> imu_lin_{};
-    std::array<float, 3> imu_ang_{};
-    std::array<float, 3> gravity_{};
-    // std::array<float, 29> pos_{};
-    // std::array<float, 29> vel_{};
-    std::vector<float> pos_{};
-    std::vector<float> vel_{};
-    std::vector<float> previous_inference_{};
-    std::array<float, 3> cmd_vel_{};
+    // Callbacks de los sensores y del comando de velocidad.
+    void twist_callback(
+        const geometry_msgs::msg::Twist::ConstSharedPtr msg);
 
-    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr twist_sub_;
-    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
-    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
-    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_sub_;
+    void imu_callback(
+        const sensor_msgs::msg::Imu::ConstSharedPtr msg);
 
-    std::vector<rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr> joint_publishers_;
+    void joint_state_callback(
+        const sensor_msgs::msg::JointState::ConstSharedPtr msg);
 
-    rclcpp::TimerBase::SharedPtr timer_;
+    void odometry_callback(
+        const nav_msgs::msg::Odometry::ConstSharedPtr msg);
 
-    std::unordered_map<std::string, float> default_pos_ = {
-        {"left_hip_pitch_joint", -0.312},
-        {"left_hip_roll_joint", 0.0},
-        {"left_hip_yaw_joint", 0.0},
-        {"left_knee_joint", 0.669},
-        {"left_ankle_pitch_joint", -0.363},
-        {"left_ankle_roll_joint", 0.0},
-        {"right_hip_pitch_joint", -0.312},
-        {"right_hip_roll_joint", 0.0},
-        {"right_hip_yaw_joint", 0.0},
-        {"right_knee_joint", 0.669},
-        {"right_ankle_pitch_joint", -0.363},
-        {"right_ankle_roll_joint", 0.0},
-        {"waist_yaw_joint", 0.0},
-        {"waist_roll_joint", 0.0},
-        {"waist_pitch_joint", 0.0},
-        {"left_shoulder_pitch_joint", 0.2},
-        {"left_shoulder_roll_joint", 0.2},
-        {"left_shoulder_yaw_joint", 0.0},
-        {"left_elbow_joint", 0.6},
-        {"left_wrist_roll_joint", 0.0},
-        {"left_wrist_pitch_joint", 0.0},
-        {"left_wrist_yaw_joint", 0.0},
-        {"right_shoulder_pitch_joint", 0.2},
-        {"right_shoulder_roll_joint", -0.2},
-        {"right_shoulder_yaw_joint", 0.0},
-        {"right_elbow_joint", 0.6},
-        {"right_wrist_roll_joint", 0.0},
-        {"right_wrist_pitch_joint", 0.0},
-        {"right_wrist_yaw_joint", 0.0}
-    };
+    RobotConfig robot_config_;
+    PolicyConfig policy_config_;
 
-    std::unordered_map<std::string, float> action_scale_ = {
-        {"left_hip_pitch_joint", 0.54754645},
-        {"left_hip_roll_joint", 0.35066146},
-        {"left_hip_yaw_joint", 0.54754645},
-        {"left_knee_joint", 0.35066146},
-        {"left_ankle_pitch_joint", 0.43857732},
-        {"left_ankle_roll_joint", 0.43857732},
-        {"right_hip_pitch_joint", 0.54754645},
-        {"right_hip_roll_joint", 0.35066146},
-        {"right_hip_yaw_joint", 0.54754645},
-        {"right_knee_joint", 0.35066146},
-        {"right_ankle_pitch_joint", 0.43857732},
-        {"right_ankle_roll_joint", 0.43857732},
-        {"waist_yaw_joint", 0.54754645},
-        {"waist_roll_joint", 0.43857732},
-        {"waist_pitch_joint", 0.43857732},
-        {"left_shoulder_pitch_joint", 0.43857732},
-        {"left_shoulder_roll_joint", 0.43857732},
-        {"left_shoulder_yaw_joint", 0.43857732},
-        {"left_elbow_joint", 0.43857732},
-        {"left_wrist_roll_joint", 0.7450087},
-        {"left_wrist_pitch_joint", 0.7450087},
-        {"left_wrist_yaw_joint", 0.07450087},
-        {"right_shoulder_pitch_joint", 0.43857732},
-        {"right_shoulder_roll_joint", 0.43857732},
-        {"right_shoulder_yaw_joint", 0.43857732},
-        {"right_elbow_joint", 0.43857732},
-        {"right_wrist_roll_joint", 0.7450087},
-        {"right_wrist_pitch_joint", 0.7450087},
-        {"right_wrist_yaw_joint", 0.07450087}
-    };
+    std::unordered_map<std::string, JointMeasurement>
+        joint_measurements_;
 
-    std::unordered_map<std::string, int> joint_order_ = {
-        {"left_hip_pitch_joint", 0},
-        {"left_hip_roll_joint", 1},
-        {"left_hip_yaw_joint", 2},
-        {"left_knee_joint", 3},
-        {"left_ankle_pitch_joint", 4},
-        {"left_ankle_roll_joint", 5},
-        {"right_hip_pitch_joint", 6},
-        {"right_hip_roll_joint", 7},
-        {"right_hip_yaw_joint", 8},
-        {"right_knee_joint", 9},
-        {"right_ankle_pitch_joint", 10},
-        {"right_ankle_roll_joint", 11},
-        {"waist_yaw_joint", 12},
-        {"waist_roll_joint", 13},
-        {"waist_pitch_joint", 14},
-        {"left_shoulder_pitch_joint", 15},
-        {"left_shoulder_roll_joint", 16},
-        {"left_shoulder_yaw_joint", 17},
-        {"left_elbow_joint", 18},
-        {"left_wrist_roll_joint", 19},
-        {"left_wrist_pitch_joint", 20},
-        {"left_wrist_yaw_joint", 21},
-        {"right_shoulder_pitch_joint", 22},
-        {"right_shoulder_roll_joint", 23},
-        {"right_shoulder_yaw_joint", 24},
-        {"right_elbow_joint", 25},
-        {"right_wrist_roll_joint", 26},
-        {"right_wrist_pitch_joint", 27},
-        {"right_wrist_yaw_joint", 28}
-    };
+    ImuMeasurement imu_measurement_;
+    BaseVelocityMeasurement base_velocity_measurement_;
 
-    std::vector<std::string> all_joints_ = {
-        "left_hip_pitch_joint",
-        "left_hip_roll_joint",
-        "left_hip_yaw_joint",
-        "left_knee_joint",
-        "left_ankle_pitch_joint",
-        "left_ankle_roll_joint",
-        "right_hip_pitch_joint",
-        "right_hip_roll_joint",
-        "right_hip_yaw_joint",
-        "right_knee_joint",
-        "right_ankle_pitch_joint",
-        "right_ankle_roll_joint",
-        "waist_yaw_joint",
-        "waist_roll_joint",
-        "waist_pitch_joint",
-        "left_shoulder_pitch_joint",
-        "left_shoulder_roll_joint",
-        "left_shoulder_yaw_joint",
-        "left_elbow_joint",
-        "left_wrist_roll_joint",
-        "left_wrist_pitch_joint",
-        "left_wrist_yaw_joint",
-        "right_shoulder_pitch_joint",
-        "right_shoulder_roll_joint",
-        "right_shoulder_yaw_joint",
-        "right_elbow_joint",
-        "right_wrist_roll_joint",
-        "right_wrist_pitch_joint",
-        "right_wrist_yaw_joint",
-    };
+    std::array<float, 3> velocity_command_{};
 
-    std::vector<std::string> policy_joints_ = {
-        "left_hip_pitch_joint",
-        "left_hip_roll_joint",
-        "left_hip_yaw_joint",
-        "left_knee_joint",
-        "left_ankle_pitch_joint",
-        "left_ankle_roll_joint",
-        "right_hip_pitch_joint",
-        "right_hip_roll_joint",
-        "right_hip_yaw_joint",
-        "right_knee_joint",
-        "right_ankle_pitch_joint",
-        "right_ankle_roll_joint",
-        "waist_yaw_joint",
-        "waist_roll_joint",
-        "waist_pitch_joint",
-        // "left_shoulder_pitch_joint",
-        // "left_shoulder_roll_joint",
-        // "left_shoulder_yaw_joint",
-        // "left_elbow_joint",
-        // "left_wrist_roll_joint",
-        // "left_wrist_pitch_joint",
-        // "left_wrist_yaw_joint",
-        // "right_shoulder_pitch_joint",
-        // "right_shoulder_roll_joint",
-        // "right_shoulder_yaw_joint",
-        // "right_elbow_joint",
-        // "right_wrist_roll_joint",
-        // "right_wrist_pitch_joint",
-        // "right_wrist_yaw_joint",
-    };
-
-    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "g1"};
+    // El entorno debe sobrevivir a la sesión ONNX.
+    Ort::Env ort_env_{ORT_LOGGING_LEVEL_WARNING, "g1_locomotion"};
     Ort::SessionOptions session_options_;
-    std::unique_ptr<Ort::Session> session_;
+
+    PolicyRuntime policy_runtime_;
+
+    std::unordered_map<
+        std::string,
+        rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr>
+        joint_publishers_;
+
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr
+        twist_sub_;
+
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr
+        imu_sub_;
+
+    rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr
+        joint_state_sub_;
+
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr
+        odometry_sub_;
+
+    rclcpp::TimerBase::SharedPtr inference_timer_;
 };
 
-} // namespace g1_locomotion
+}  // namespace g1_locomotion
 
-#endif //G1_LOCOMOTION__INFERENCE_HPP_
+#endif  // G1_LOCOMOTION__INFERENCE_HPP_
