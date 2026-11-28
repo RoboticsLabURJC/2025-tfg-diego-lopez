@@ -50,7 +50,7 @@
     </model>
 
     <model name='pilar_2'>
-      <pose>-2.0 0.0 0.3 0 0 0</pose>
+      <pose>-2.0 0.0 0.325 0 0 0</pose>
       <link name='box_link'>
         <inertial>
           <inertia>
@@ -67,7 +67,7 @@
         <collision name='box_collision'>
           <geometry>
             <box>
-              <size>0.3 0.3 0.6 1</size>
+              <size>0.3 0.3 0.65 1</size>
             </box>
           </geometry>
           <surface>
@@ -81,7 +81,7 @@
         <visual name='box_visual'>
           <geometry>
             <box>
-              <size>0.3 0.3 0.6</size>
+              <size>0.3 0.3 0.65</size>
             </box>
           </geometry>
           <material>

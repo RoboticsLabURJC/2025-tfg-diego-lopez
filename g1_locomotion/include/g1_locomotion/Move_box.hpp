@@ -7,7 +7,9 @@
 #include "nav_msgs/msg/odometry.hpp"
 #include "std_msgs/msg/float64.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#include "std_msgs/msg/string.hpp"
 
+#include <string>
 #include <unordered_map>
 
 namespace g1_locomotion
@@ -21,6 +23,7 @@ public:
 private:    
     void odometry_callback(const nav_msgs::msg::Odometry::ConstSharedPtr odometry);
     void joint_state_callback(const sensor_msgs::msg::JointState::ConstSharedPtr joint_state);
+    void active_policy_callback(const std_msgs::msg::String::ConstSharedPtr policy);
     void control_cycle();
     
     void check_state();
@@ -66,7 +69,7 @@ private:
     };
     std::array<std::array<float, 2>, 2> targets_ = {{
         {1.8, 0.0},
-        {-1.7, 0.0},
+        {-1.65, 0.0},
     }};
 
     rclcpp::TimerBase::SharedPtr timer_;
@@ -74,9 +77,12 @@ private:
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odometry_sub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr joint_state_sub_;
 
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr active_policy_sub_;
+    
     std::vector<rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr> not_controlled_joint_publishers_;
     std::vector<rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr> controlled_joint_publishers_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr twist_publisher_; 
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr set_policy_publisher_;
     
     int state;
     bool first;
@@ -88,11 +94,8 @@ private:
         {"right_wrist_roll_joint", 0.0},
     };
 
-    float SHOULDER_PITCH_POS_ = -0.75;
-    float WRIST_ROLL_POS_ = -2.7;
-
-    float SHOULDER_SCALE_ = 0.43857732;
-    float WRIST_SCALE_= 0.7450087;
+    float SHOULDER_PITCH_POS_ = -1.0;
+    float WRIST_ROLL_POS_ = -1.97;
 
     bool first_joint_state_;
 
@@ -107,6 +110,7 @@ private:
 
     enum{
         GOAL_0,
+        SWITCH_TO_BOX_POLICY,
         PICK_1,
         PICK_2,
         GOAL_1,
@@ -130,6 +134,12 @@ private:
         0.0f,
         3.14159,
     };
+
+
+    std::string active_policy_;
+
+    double arm_motion_duration_ = 3.0;
+    rclcpp::Time arm_motion_start_time_;
 };
 
 } // namespace g1_locomotion

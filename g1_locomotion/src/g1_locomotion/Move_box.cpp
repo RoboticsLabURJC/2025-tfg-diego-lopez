@@ -28,6 +28,13 @@ Move_box::Move_box() : Node("move_box")
     
     joint_state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
         "/g1/joint_states", 10, std::bind(&Move_box::joint_state_callback, this, _1));
+
+    active_policy_sub_ = create_subscription<std_msgs::msg::String>(
+    "/g1/locomotion/active_policy", 10,
+    std::bind(&Move_box::active_policy_callback, this, _1));
+
+    set_policy_publisher_ = create_publisher<std_msgs::msg::String>(
+        "/g1/locomotion/set_policy", 10);
     
     twist_publisher_ = create_publisher<geometry_msgs::msg::Twist> ("/cmd_vel", 10);
 
@@ -64,6 +71,13 @@ Move_box::twist_publisher(float x, float w)
     msg.angular.z = w;
     
     twist_publisher_->publish(msg);
+}
+
+void
+Move_box::active_policy_callback(
+    const std_msgs::msg::String::ConstSharedPtr policy)
+{
+    active_policy_ = policy->data;
 }
 
 void
@@ -263,11 +277,11 @@ void Move_box::navigate(
                 w = std::copysign(angular_speed, angle_error);
             }
 
-            RCLCPP_INFO(
-                this->get_logger(),
-                "TURN_TO_FINAL | error=%.3f | x=%.3f | w=%.3f",
-                angle_error, x, w
-            );
+            // RCLCPP_INFO(
+            //     this->get_logger(),
+            //     "TURN_TO_FINAL | error=%.3f | x=%.3f | w=%.3f",
+            //     angle_error, x, w
+            // );
 
             break;
         }
@@ -280,6 +294,15 @@ void Move_box::navigate(
 
             break;
         }
+    }
+
+    if (x == 0.0f && w != 0.0f) {
+        const float min_turn_command =
+            active_policy_ == "walk_with_box" ? 1.8f : 1.0f;
+
+        w = std::copysign(
+            std::max(std::abs(w), min_turn_command),
+            w);
     }
 
     RCLCPP_INFO(
@@ -297,6 +320,13 @@ void Move_box::navigate(
 
 void
 Move_box::move_arms() {
+    if (active_policy_ != "walk_with_box" ||
+        state == GOAL_0 ||
+        state == SWITCH_TO_BOX_POLICY)
+    {
+        return;
+    }
+
     for(size_t i = 0; i < not_controlled_joints_.size(); i++) {
         std_msgs::msg::Float64 msg;
         msg.data = not_controlled_joints_pos_[i];
@@ -323,20 +353,35 @@ Move_box::check_state()
     {
     case GOAL_0:
         if (navigation_done_) {
+            state = SWITCH_TO_BOX_POLICY;
+            first = true;
+        }
+        break;
+
+    case SWITCH_TO_BOX_POLICY:
+        if (!first && active_policy_ == "walk_with_box") {
             state = PICK_1;
             first = true;
         }
         break;
 
     case PICK_1:
-        if (abs(wrist_roll_pos_ - (WRIST_ROLL_POS_* WRIST_SCALE_)) < 0.1){
+        if (abs(wrist_roll_pos_ - (WRIST_ROLL_POS_)) < 0.1){
             state = PICK_2;
             first = true;
         }
         break;
 
     case PICK_2:
-        if (abs(shoulder_pitch_pos_ - (SHOULDER_PITCH_POS_* SHOULDER_SCALE_)) < 0.05){
+        if (!first &&
+            (now() - arm_motion_start_time_).seconds()
+                >= arm_motion_duration_)
+        {
+            controlled_joints_pos_["left_shoulder_pitch_joint"] =
+                SHOULDER_PITCH_POS_;
+            controlled_joints_pos_["right_shoulder_pitch_joint"] =
+                SHOULDER_PITCH_POS_;
+
             state = GOAL_1;
             first = true;
             navigation_done_ = false;
@@ -351,7 +396,13 @@ Move_box::check_state()
         break;
         
     case DROP_1:
-        if (abs(shoulder_pitch_pos_) < 0.05){
+        if (!first &&
+            (now() - arm_motion_start_time_).seconds()
+                >= arm_motion_duration_)
+        {
+            controlled_joints_pos_["left_shoulder_pitch_joint"] = 0.0;
+            controlled_joints_pos_["right_shoulder_pitch_joint"] = 0.0;
+
             state = DROP_2;
             first = true;
         }
@@ -371,19 +422,35 @@ Move_box::check_state()
 
 void
 Move_box::control_cycle() {
+    if (state != GOAL_0 &&
+        state != SWITCH_TO_BOX_POLICY &&
+        active_policy_ != "walk_with_box")
+    {
+        twist_publisher(0.0, 0.0);
+        return; 
+    }
     check_state();
 
     RCLCPP_INFO(
         this->get_logger(),
-        "CONTROL CYCLE -> state=%d, first=%s",
-        state,
-        first ? "true" : "false"
-    );
+        "state=%d",
+        state);
 
     switch (state)
     {
     case GOAL_0:
         navigate(targets_[0][0], targets_[0][1], target_yaw_[0]);
+        break;
+
+    case SWITCH_TO_BOX_POLICY:
+        twist_publisher(0.0, 0.0);
+
+        if (first) {
+            std_msgs::msg::String msg;
+            msg.data = "walk_with_box";
+            set_policy_publisher_->publish(msg);
+            first = false;
+        }
         break;
 
     case PICK_1:
@@ -396,26 +463,57 @@ Move_box::control_cycle() {
         break;
 
     case PICK_2:
-        if (first){
-            controlled_joints_pos_["left_shoulder_pitch_joint"] = SHOULDER_PITCH_POS_;
-            controlled_joints_pos_["right_shoulder_pitch_joint"] = SHOULDER_PITCH_POS_;
+    {
+        if (first) {
+            arm_motion_start_time_ = now();
             first = false;
         }
+
+        const double t = std::clamp(
+            (now() - arm_motion_start_time_).seconds()
+                / arm_motion_duration_,
+            0.0, 1.0);
+
+        // Interpolación con arranque y frenado suaves.
+        const float progress = static_cast<float>(
+            t * t * t * (10.0 - 15.0 * t + 6.0 * t * t));
+
+        const float position = progress * SHOULDER_PITCH_POS_;
+
+        controlled_joints_pos_["left_shoulder_pitch_joint"] = position;
+        controlled_joints_pos_["right_shoulder_pitch_joint"] = position;
+
         twist_publisher(0.0, 0.0);
         break;
+    }
 
     case GOAL_1:
         navigate(targets_[1][0], targets_[1][1], target_yaw_[1]);
         break;
 
     case DROP_1:
-        if (first){
-            controlled_joints_pos_["left_shoulder_pitch_joint"] = 0.0;
-            controlled_joints_pos_["right_shoulder_pitch_joint"] = 0.0;
+    {
+        if (first) {
+            arm_motion_start_time_ = now();
             first = false;
         }
+
+        const double t = std::clamp(
+            (now() - arm_motion_start_time_).seconds()
+                / arm_motion_duration_,
+            0.0, 1.0);
+
+        const float progress = static_cast<float>(
+            t * t * t * (10.0 - 15.0 * t + 6.0 * t * t));
+
+        const float position = (1.0f - progress) * SHOULDER_PITCH_POS_;
+
+        controlled_joints_pos_["left_shoulder_pitch_joint"] = position;
+        controlled_joints_pos_["right_shoulder_pitch_joint"] = position;
+
         twist_publisher(0.0, 0.0);
         break;
+    }
 
     case DROP_2:
         if (first){
