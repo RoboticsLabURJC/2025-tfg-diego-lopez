@@ -13,9 +13,16 @@
 
 #include "ament_index_cpp/get_package_share_directory.hpp"
 
-#include "tf2/LinearMath/Quaternion.h"
-#include "tf2/LinearMath/Matrix3x3.h"
-#include "tf2/LinearMath/Vector3.h"
+// Allow to use it bowth in jazzy and lyrical
+#if __has_include(<tf2/LinearMath/Quaternion.hpp>)
+#include <tf2/LinearMath/Quaternion.hpp>
+#include <tf2/LinearMath/Matrix3x3.hpp>
+#include <tf2/LinearMath/Vector3.hpp>
+#else
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Matrix3x3.h>
+#include <tf2/LinearMath/Vector3.h>
+#endif
 
 
 namespace g1_locomotion

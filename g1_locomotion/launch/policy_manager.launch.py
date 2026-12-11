@@ -24,7 +24,7 @@ def generate_launch_description():
             os.path.join(sim_path, 'launch', 'launch_g1_sim.launch.py')
         ),
         launch_arguments={
-            'robot_model': 'g1_training_pd'
+            'robot_model': 'g1_training_pd',
         }.items()
     )
 

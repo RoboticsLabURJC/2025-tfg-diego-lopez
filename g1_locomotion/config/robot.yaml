@@ -1,5 +1,5 @@
 robot:
-  default_policy: walk
+  default_policy: get_up
   sensor_timeout_ms: 200
 
   default_positions:

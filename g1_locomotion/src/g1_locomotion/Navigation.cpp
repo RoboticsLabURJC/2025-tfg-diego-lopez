@@ -1,7 +1,14 @@
 #include "g1_locomotion/Navigation.hpp"
 #include <cmath>
+
+// Allow to use it bowth in jazzy and lyrical
+#if __has_include(<tf2/LinearMath/Quaternion.hpp>)
+#include <tf2/LinearMath/Quaternion.hpp>
+#include <tf2/LinearMath/Matrix3x3.hpp>
+#else
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Matrix3x3.h>
+#endif
 
 
 namespace g1_locomotion

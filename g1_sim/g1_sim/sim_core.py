@@ -80,6 +80,7 @@ def create_runtime_actions(
     run,
     use_software_rendering,
     verbose,
+    spawn_pitch=0.0,
 ):
     gazebo_env = {
         'GZ_SIM_RESOURCE_PATH': os.pathsep.join([
@@ -130,6 +131,8 @@ def create_runtime_actions(
                             str(spawn_y),
                             '-z',
                             str(spawn_z),
+                            '-P',
+                            str(spawn_pitch),
                         ],
                         output='screen',
                     )
@@ -178,6 +181,7 @@ def _create_runtime_actions_from_launch_args(context):
         spawn_x=LaunchConfiguration('spawn_x').perform(context),
         spawn_y=LaunchConfiguration('spawn_y').perform(context),
         spawn_z=LaunchConfiguration('spawn_z').perform(context),
+        spawn_pitch=LaunchConfiguration('spawn_pitch').perform(context),
         gui=_as_bool(LaunchConfiguration('gui').perform(context)),
         run=_as_bool(LaunchConfiguration('run').perform(context)),
         use_software_rendering=_as_bool(
@@ -219,6 +223,11 @@ def generate_launch_description():
                 'spawn_z',
                 default_value='0.80',
                 description='Robot spawn Z coordinate.',
+            ),
+            DeclareLaunchArgument(
+                'spawn_pitch',
+                default_value='0.0',
+                description='Robot spawn pitch in radians.',
             ),
             DeclareLaunchArgument(
                 'gui',

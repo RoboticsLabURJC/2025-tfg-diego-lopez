@@ -1,7 +1,7 @@
-  cmake_minimum_required(VERSION 3.8)
+  cmake_minimum_required(VERSION 3.12)
   project(g1_locomotion)
 
-  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -55,37 +55,38 @@
     src/g1_locomotion/Navigation.cpp
     src/g1_locomotion/Move_box.cpp
   )
-  ament_target_dependencies(${PROJECT_NAME} ${dependencies})
 
+  
+  target_include_directories(${PROJECT_NAME} PUBLIC /usr/local/include)
 
-
-  include_directories(/usr/local/include)
-
-  target_link_libraries(${PROJECT_NAME}
+  target_link_libraries(${PROJECT_NAME} PUBLIC
+    rclcpp::rclcpp
+    ${geometry_msgs_TARGETS}
+    ${sensor_msgs_TARGETS}
+    ${nav_msgs_TARGETS}
+    ${std_msgs_TARGETS}
+    tf2::tf2
+    ament_index_cpp::ament_index_cpp
     /usr/local/lib/libonnxruntime.so
     "${policy_typesupport_target}"
     ${policy_yaml_target}
   )
 
   add_executable(g1_locomotion_main src/g1_locomotion_main.cpp)
-  ament_target_dependencies(g1_locomotion_main ${dependencies})
-  target_link_libraries(g1_locomotion_main ${PROJECT_NAME})
-
   add_executable(random_movement_main src/random_movement_main.cpp)
-  ament_target_dependencies(random_movement_main ${dependencies})
-  target_link_libraries(random_movement_main ${PROJECT_NAME})
-
   add_executable(navigation_main src/navigation_main.cpp)
-  ament_target_dependencies(navigation_main ${dependencies})
-  target_link_libraries(navigation_main ${PROJECT_NAME})
-
   add_executable(move_box_main src/move_box_main.cpp)
-  ament_target_dependencies(move_box_main ${dependencies})
-  target_link_libraries(move_box_main ${PROJECT_NAME})
-
   add_executable(policy_manager_main src/policy_manager_main.cpp)
-  ament_target_dependencies(policy_manager_main ${dependencies})
-  target_link_libraries(policy_manager_main ${PROJECT_NAME})
+
+  foreach(node IN ITEMS
+    g1_locomotion_main
+    random_movement_main
+    navigation_main
+    move_box_main
+    policy_manager_main
+  )
+    target_link_libraries(${node} PRIVATE ${PROJECT_NAME})
+  endforeach()
 
   install(TARGETS
       ${PROJECT_NAME}
