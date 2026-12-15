@@ -53,25 +53,60 @@ The repository is now ready to use.
 
 ## Usage
 
-Once the repository has been installed and the workspace has been sourced, the complete locomotion stack can be used with:
+After installing the repository and sourcing the workspace, start the simulation and the `policy_manager` with the main launcher:
+
+```bash
+ros2 launch g1_locomotion policy_manager.launch.py
+```
+
+This launcher supports switching between locomotion policies during execution. The initial policy is defined by `default_policy` in `robot.yaml`.
+
+### Fixed-Policy Mode
+
+To use a single policy without the policy manager, run:
 
 ```bash
 ros2 launch g1_locomotion g1_locomotion.launch.py
 ```
 
-If needed, the locomotion inference node can be started with:
+It starts the locomotion stack using the policy defined by `default_policy` in `robot.yaml`. In this mode, the policy remains fixed and cannot be changed during execution.
+
+### Running Components Separately
+
+Start one of the following nodes, depending on whether policy switching is required.
+
+For policy switching, start the policy manager:
+
+```bash
+ros2 run g1_locomotion policy_manager_main
+```
+
+For a fixed policy, start the inference node:
 
 ```bash
 ros2 run g1_locomotion g1_locomotion_main
 ```
 
-and the simulation using:
+Then start the simulation:
+
 ```bash
 ros2 launch g1_sim launch_g1_sim.launch.py
 ```
 
-**!IMPORTANT**
+### Important: Startup Order
 
-When not using the `g1_locomotion` launcher, make sure to start the inference node **before** launching the simulation.
+**Always start the policy manager or the fixed-policy inference node BEFORE launching the simulation.**
 
 Otherwise, the controller may not send commands in time, causing the robot to fall during startup.
+
+### Policy Selection
+
+To switch between locomotion policies during execution manualy, open a new terminal, source the workspace, and run:
+
+```bash
+ros2 run g1_locomotion policy_selector.py
+```
+
+The policy selector provides an interactive command-line interface that displays a numbered list of the modes currently supported by the `policy_manager`.
+
+To switch to a different mode, enter its corresponding number and press Enter. This allows switching between locomotion modes without restarting the simulation or the policy manager.

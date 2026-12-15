@@ -28,6 +28,9 @@ def generate_launch_description():
             default_value='g1_free_roam'
         ),
 
+        DeclareLaunchArgument('spawn_z', default_value='0.80'),
+        DeclareLaunchArgument('spawn_pitch', default_value='0.0'),
+
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(core_launch),
             launch_arguments={
@@ -38,7 +41,8 @@ def generate_launch_description():
 
                 'spawn_x': '0.0',
                 'spawn_y': '0.0',
-                'spawn_z': '0.80',
+                'spawn_z': LaunchConfiguration('spawn_z'),
+                'spawn_pitch': LaunchConfiguration('spawn_pitch'),
 
                 'gui': 'true',
                 'run': 'true',

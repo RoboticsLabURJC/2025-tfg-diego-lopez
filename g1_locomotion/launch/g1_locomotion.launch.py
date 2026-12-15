@@ -22,7 +22,10 @@ def generate_launch_description():
     sim_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(sim_path, 'launch', 'launch_g1_sim.launch.py')
-        )
+        ),
+        launch_arguments={
+            'robot_model': 'g1_training_pd'
+        }.items()
     )
 
     locomotion_node = Node(

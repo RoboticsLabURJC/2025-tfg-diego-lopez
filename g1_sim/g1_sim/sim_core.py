@@ -16,6 +16,7 @@ WORLD_ALIASES = {
 
 ROBOT_ALIASES = {
     'g1_free_roam': os.path.join(PKG, 'models', 'g1_29dof', 'model.sdf'),
+    'g1_training_pd': os.path.join(PKG, 'models', 'g1_29dof_training_pd', 'model.sdf'),
     'g1_demo_vel': os.path.join(PKG, 'models', 'g1_demo_cmd_vel', 'model.sdf'),
     'g1_demo_pos': os.path.join(PKG, 'models', 'g1_demo_cmd_pos', 'model.sdf'),
 }
@@ -55,6 +56,7 @@ def _resolve_bridge_config(bridge_config, robot_model):
     if robot_model in (
         ROBOT_ALIASES['g1_demo_pos'],
         ROBOT_ALIASES['g1_free_roam'],
+        ROBOT_ALIASES['g1_training_pd'],
     ):
         return BRIDGE_ALIASES['g1_pos']
 
@@ -62,7 +64,7 @@ def _resolve_bridge_config(bridge_config, robot_model):
         return BRIDGE_ALIASES['g1_vel']
 
     raise ValueError(
-        'bridge_config:=auto only supports robot_model:=g1_free_roam, robot_model:=g1_demo_vel or robot_model:=g1_demo_pos. Set bridge_config explicitly for custom models.'
+        'bridge_config:=auto only supports robot_model:=g1_free_roam, robot_model:=g1_training_pd, robot_model:=g1_demo_vel or robot_model:=g1_demo_pos. Set bridge_config explicitly for custom models.'
     )
 
 
@@ -78,6 +80,7 @@ def create_runtime_actions(
     run,
     use_software_rendering,
     verbose,
+    spawn_pitch=0.0,
 ):
     gazebo_env = {
         'GZ_SIM_RESOURCE_PATH': os.pathsep.join([
@@ -128,6 +131,8 @@ def create_runtime_actions(
                             str(spawn_y),
                             '-z',
                             str(spawn_z),
+                            '-P',
+                            str(spawn_pitch),
                         ],
                         output='screen',
                     )
@@ -176,6 +181,7 @@ def _create_runtime_actions_from_launch_args(context):
         spawn_x=LaunchConfiguration('spawn_x').perform(context),
         spawn_y=LaunchConfiguration('spawn_y').perform(context),
         spawn_z=LaunchConfiguration('spawn_z').perform(context),
+        spawn_pitch=LaunchConfiguration('spawn_pitch').perform(context),
         gui=_as_bool(LaunchConfiguration('gui').perform(context)),
         run=_as_bool(LaunchConfiguration('run').perform(context)),
         use_software_rendering=_as_bool(
@@ -217,6 +223,11 @@ def generate_launch_description():
                 'spawn_z',
                 default_value='0.80',
                 description='Robot spawn Z coordinate.',
+            ),
+            DeclareLaunchArgument(
+                'spawn_pitch',
+                default_value='0.0',
+                description='Robot spawn pitch in radians.',
             ),
             DeclareLaunchArgument(
                 'gui',
