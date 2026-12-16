@@ -8,6 +8,7 @@
 #include "std_msgs/msg/float64.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/string.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -109,6 +110,8 @@ private:
     std::array<float, 4> quat;
 
     enum{
+        GET_UP,
+        SWITCH_TO_WALK_POLICY,
         GOAL_0,
         SWITCH_TO_BOX_POLICY,
         PICK_1,
@@ -140,6 +143,22 @@ private:
 
     double arm_motion_duration_ = 3.0;
     rclcpp::Time arm_motion_start_time_;
+
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+
+    void imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr imu);
+
+    double roll_ = 0.0;
+    double pitch_ = 0.0;
+
+    bool standing_ = false;
+    double standing_since_ = -1.0;
+    double last_imu_time_ = -1.0;
+
+    static constexpr double ROLL_TOLERANCE_ = 0.20;
+    static constexpr double PITCH_TOLERANCE_ = 0.40;
+    static constexpr double STANDING_TOLERANCE_ = 0.15;
+    static constexpr double STANDING_TIME_ = 1.0;
 };
 
 } // namespace g1_locomotion

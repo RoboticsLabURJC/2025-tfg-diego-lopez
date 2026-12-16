@@ -20,7 +20,7 @@ using std::placeholders::_1;
 
 Move_box::Move_box() : Node("move_box")
 {  
-    state = GOAL_0;
+    state = GET_UP;
     first = true;
 
     shoulder_pitch_pos_ = 0.0;
@@ -38,8 +38,12 @@ Move_box::Move_box() : Node("move_box")
         "/g1/joint_states", 10, std::bind(&Move_box::joint_state_callback, this, _1));
 
     active_policy_sub_ = create_subscription<std_msgs::msg::String>(
-    "/g1/locomotion/active_policy", 10,
-    std::bind(&Move_box::active_policy_callback, this, _1));
+        "/g1/locomotion/active_policy", 10,
+        std::bind(&Move_box::active_policy_callback, this, _1));
+
+    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+        "/g1/imu/pelvis", rclcpp::SensorDataQoS(),
+        std::bind(&Move_box::imu_callback, this, _1));
 
     set_policy_publisher_ = create_publisher<std_msgs::msg::String>(
         "/g1/locomotion/set_policy", 10);
@@ -123,6 +127,44 @@ Move_box::joint_state_callback(const sensor_msgs::msg::JointState::ConstSharedPt
     //     "Shoulder -> %.3f",
     //     wrist_roll_pos_ / WRIST_SCALE_
     // );
+}
+
+void
+Move_box::imu_callback(const sensor_msgs::msg::Imu::ConstSharedPtr imu)
+{
+    if (state != GET_UP) {
+        return;
+    }
+
+    tf2::Quaternion q(
+        imu->orientation.x,
+        imu->orientation.y,
+        imu->orientation.z,
+        imu->orientation.w);
+
+    double yaw;
+    tf2::Matrix3x3(q).getRPY(roll_, pitch_, yaw);
+
+    const double t = rclcpp::Time(imu->header.stamp).seconds();
+
+    if (t < last_imu_time_ || t - last_imu_time_ > 0.2) {
+        standing_since_ = -1.0;
+    }
+
+    last_imu_time_ = t;
+
+    if (std::abs(roll_) < ROLL_TOLERANCE_ && std::abs(pitch_) < PITCH_TOLERANCE_)
+    {
+        if (standing_since_ < 0.0) {
+            standing_since_ = t;
+        }
+
+        standing_ = (t - standing_since_) >= STANDING_TIME_;
+    }
+    else {
+        standing_since_ = -1.0;
+        standing_ = false;
+    }
 }
 
 void Move_box::navigate(
@@ -359,6 +401,20 @@ Move_box::check_state()
 {
     switch (state)
     {
+    case GET_UP:
+        if (standing_) {
+            state = SWITCH_TO_WALK_POLICY;
+            first = true;
+        }
+        break;
+
+    case SWITCH_TO_WALK_POLICY:
+        if (!first && active_policy_ == "walk") {
+            state = GOAL_0;
+            first = true;
+        }
+        break;
+
     case GOAL_0:
         if (navigation_done_) {
             state = SWITCH_TO_BOX_POLICY;
@@ -430,12 +486,14 @@ Move_box::check_state()
 
 void
 Move_box::control_cycle() {
-    if (state != GOAL_0 &&
+    if (state != GET_UP &&
+        state != SWITCH_TO_WALK_POLICY &&
+        state != GOAL_0 &&
         state != SWITCH_TO_BOX_POLICY &&
         active_policy_ != "walk_with_box")
     {
         twist_publisher(0.0, 0.0);
-        return; 
+        return;
     }
     check_state();
 
@@ -446,6 +504,23 @@ Move_box::control_cycle() {
 
     switch (state)
     {
+    case GET_UP:
+        RCLCPP_INFO(
+            this->get_logger(),
+            "GET_UP | roll=%.3f | pitch=%.3f | standing=%d",
+            roll_, pitch_, standing_
+        );
+        return;
+
+    case SWITCH_TO_WALK_POLICY:
+        if (first) {
+            std_msgs::msg::String msg;
+            msg.data = "walk";
+            set_policy_publisher_->publish(msg);
+            first = false;
+        }
+        break;
+
     case GOAL_0:
         navigate(targets_[0][0], targets_[0][1], target_yaw_[0]);
         break;
