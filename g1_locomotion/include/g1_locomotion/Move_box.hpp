@@ -110,6 +110,7 @@ private:
     std::array<float, 4> quat;
 
     enum{
+        SWITCH_TO_GET_UP_POLICY,
         GET_UP,
         SWITCH_TO_WALK_POLICY,
         GOAL_0,

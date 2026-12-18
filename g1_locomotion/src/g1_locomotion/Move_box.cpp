@@ -20,7 +20,7 @@ using std::placeholders::_1;
 
 Move_box::Move_box() : Node("move_box")
 {  
-    state = GET_UP;
+    state = SWITCH_TO_GET_UP_POLICY;
     first = true;
 
     shoulder_pitch_pos_ = 0.0;
@@ -401,6 +401,13 @@ Move_box::check_state()
 {
     switch (state)
     {
+    case SWITCH_TO_GET_UP_POLICY:
+        if (!first && active_policy_ == "get_up") {
+            state = GET_UP;
+            first = true;
+        }
+        break;
+
     case GET_UP:
         if (standing_) {
             state = SWITCH_TO_WALK_POLICY;
@@ -486,7 +493,8 @@ Move_box::check_state()
 
 void
 Move_box::control_cycle() {
-    if (state != GET_UP &&
+    if (state != SWITCH_TO_GET_UP_POLICY &&
+        state != GET_UP &&
         state != SWITCH_TO_WALK_POLICY &&
         state != GOAL_0 &&
         state != SWITCH_TO_BOX_POLICY &&
@@ -504,6 +512,14 @@ Move_box::control_cycle() {
 
     switch (state)
     {
+    case SWITCH_TO_GET_UP_POLICY:
+        if (first) {
+            std_msgs::msg::String msg;
+            msg.data = "get_up";
+            set_policy_publisher_->publish(msg);
+            first = false;
+        }
+        break;
     case GET_UP:
         RCLCPP_INFO(
             this->get_logger(),

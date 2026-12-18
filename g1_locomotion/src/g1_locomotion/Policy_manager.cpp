@@ -55,13 +55,29 @@ PolicyManager::PolicyManager()
     
     
     load_policies();
+    load_policy_models();
+
+    PolicyConfig hold;
+    hold.name = "hold";
+    hold.observation_order = {"relative_joint_positions"};
+
+    hold.controlled_joints = policies_.at("walk").controlled_joints;
+    hold.observed_joints = hold.controlled_joints;
+    hold.frequency_hz = policies_.at("walk").frequency_hz;
+
+    if (!policies_.emplace(hold.name, hold).second) {
+        throw std::runtime_error("Reserved policy name: hold");
+    }
+
+    policy_runtimes_.try_emplace(hold.name);
+    available_policy_names_.push_back(hold.name);
+
     if (policies_.find(robot_config_.default_policy) == policies_.end()) {
         throw std::runtime_error(
             "Default policy is not available: " +
             robot_config_.default_policy);
     }
 
-    load_policy_models();
     create_joint_publishers();
 
     publish_available_policies();
@@ -1221,6 +1237,12 @@ PolicyManager::inference_cycle()
                 "Required sensor observations are invalid or outdated");
         }
 
+        if (policy.name == "hold") {
+            publish_joint_targets(policy, runtime);
+            activation_backup_.reset();
+            return;
+        }
+
         const auto snapshot = capture_observation_snapshot();
 
         compute_actions(policy, runtime, snapshot, velocity_command_);
@@ -1482,6 +1504,35 @@ PolicyManager::process_policy_request()
             commit_prepared_policy(std::move(*prepared)))
         {
             return true;
+        }
+        
+        if (pending_policy_name_ == "hold") {
+            const auto& source = policies_.at(
+                active_policy_name_.empty()
+                    ? robot_config_.default_policy
+                    : active_policy_name_);
+
+            auto& hold = policies_.at("hold");
+
+            hold.frequency_hz = source.frequency_hz;
+            hold.controlled_joints = source.controlled_joints;
+            hold.observed_joints = hold.controlled_joints;
+
+            if (!observations_ready(hold, robot_config_.sensor_timeout)) {
+                throw std::runtime_error(
+                    "Hold requires fresh joint states");
+            }
+
+            PreparedPolicy next{"hold", policy_request_id_, {}};
+
+            auto& targets = next.runtime.position_targets;
+
+            for (const auto& joint : hold.controlled_joints) {
+                targets.push_back(
+                    joint_measurements_.at(joint).position);
+            }
+
+            return commit_prepared_policy(std::move(next));
         }
 
         // Start a pending request when the previous task has been collected.
